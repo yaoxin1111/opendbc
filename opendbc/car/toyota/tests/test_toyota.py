@@ -1,10 +1,13 @@
 import unittest
 
-from opendbc.car import Bus
+from opendbc.can import CANPacker
+from opendbc.car import Bus, CanData, DT_CTRL, structs
 from opendbc.car.structs import CarParams
 from opendbc.car.fw_versions import build_fw_dict
+from opendbc.car.toyota import toyotacan
 from opendbc.car.toyota.fingerprints import FW_VERSIONS
-from opendbc.car.toyota.values import CAR, DBC, ToyotaFlags, FW_QUERY_CONFIG, PLATFORM_CODE_ECUS, \
+from opendbc.car.toyota.interface import CarInterface
+from opendbc.car.toyota.values import CAR, DBC, STATIC_DSU_MSGS, ToyotaFlags, ToyotaSafetyFlags, FW_QUERY_CONFIG, PLATFORM_CODE_ECUS, \
                                                   FUZZY_EXCLUDED_PLATFORMS, get_platform_codes, match_fw_to_car_fuzzy
 from opendbc.testing import fuzzy_test
 
@@ -166,3 +169,157 @@ class TestToyotaFingerprint(unittest.TestCase):
         platforms_with_shared_codes |= {str(platform), *matches}
 
     assert platforms_with_shared_codes == FUZZY_EXCLUDED_PLATFORMS, (len(platforms_with_shared_codes), len(FW_VERSIONS))
+
+
+class TestToyotaUnpluggedDSU(unittest.TestCase):
+  @staticmethod
+  def _make_car_fw(include_dsu: bool):
+    ecus = [
+      (Ecu.eps, 0x7a1, 0),
+      (Ecu.abs, 0x7b0, 0),
+      (Ecu.fwdRadar, 0x750, 0xf),
+      (Ecu.fwdCamera, 0x750, 0x6d),
+      (Ecu.engine, 0x700, 0),
+      (Ecu.hybrid, 0x7e2, 0),
+    ]
+    if include_dsu:
+      ecus.append((Ecu.dsu, 0x791, 0))
+    return [CarParams.CarFw(ecu=ecu, address=addr, subAddress=sub_addr, fwVersion=b"") for ecu, addr, sub_addr in ecus]
+
+  @staticmethod
+  def _empty_fingerprints():
+    return {bus: {} for bus in range(7)}
+
+  @staticmethod
+  def _make_prius_can_frames(packer: CANPacker, include_pre_collision: bool):
+    pt_msgs = [
+      packer.make_can_msg("VSC1S07", 0, {}),
+      packer.make_can_msg("BODY_CONTROL_STATE", 0, {}),
+      packer.make_can_msg("BODY_CONTROL_STATE_2", 0, {}),
+      packer.make_can_msg("BRAKE_MODULE", 0, {}),
+      packer.make_can_msg("ESP_CONTROL", 0, {}),
+      packer.make_can_msg("PCM_CRUISE", 0, {"GAS_RELEASED": 1}),
+      packer.make_can_msg("PCM_CRUISE_2", 0, {}),
+      packer.make_can_msg("PCM_CRUISE_SM", 0, {}),
+      packer.make_can_msg("GEAR_PACKET", 0, {}),
+      packer.make_can_msg("WHEEL_SPEEDS", 0, {}),
+      packer.make_can_msg("STEER_ANGLE_SENSOR", 0, {}),
+      packer.make_can_msg("STEER_TORQUE_SENSOR", 0, {"STEER_ANGLE_INITIALIZING": 0}),
+      packer.make_can_msg("BLINKERS_STATE", 0, {}),
+      packer.make_can_msg("EPS_STATUS", 0, {}),
+      packer.make_can_msg("LIGHT_STALK", 0, {}),
+    ]
+    if include_pre_collision:
+      pt_msgs.append(packer.make_can_msg("PRE_COLLISION", 0, {}))
+    cam_msgs = [
+      packer.make_can_msg("LKAS_HUD", 2, {}),
+    ]
+    return [CanData(addr, dat, bus) for addr, dat, bus in pt_msgs + cam_msgs]
+
+  def test_prius_unplugged_dsu_params(self):
+    CP = CarInterface.get_params(CAR.TOYOTA_PRIUS, self._empty_fingerprints(), self._make_car_fw(include_dsu=False),
+                                 alpha_long=False, is_release=False, docs=False)
+    assert bool(CP.flags & ToyotaFlags.UNPLUGGED_DSU)
+    assert CP.openpilotLongitudinalControl
+    assert CP.autoResumeSng
+    assert (CP.safetyConfigs[0].safetyParam & ToyotaSafetyFlags.STOCK_LONGITUDINAL) == 0
+
+  def test_prius_with_dsu_and_non_dsu_cars(self):
+    cp_with_dsu = CarInterface.get_params(CAR.TOYOTA_PRIUS, self._empty_fingerprints(), self._make_car_fw(include_dsu=True),
+                                          alpha_long=False, is_release=False, docs=False)
+    assert not (cp_with_dsu.flags & ToyotaFlags.UNPLUGGED_DSU)
+    assert not cp_with_dsu.openpilotLongitudinalControl
+    assert bool(cp_with_dsu.safetyConfigs[0].safetyParam & ToyotaSafetyFlags.STOCK_LONGITUDINAL)
+
+    cp_empty_fw = CarInterface.get_params(CAR.TOYOTA_PRIUS, self._empty_fingerprints(), [],
+                                          alpha_long=False, is_release=False, docs=False)
+    assert not (cp_empty_fw.flags & ToyotaFlags.UNPLUGGED_DSU)
+
+    for car_model in (CAR.TOYOTA_PRIUS_TSS2, CAR.LEXUS_IS):
+      with self.subTest(car_model=car_model.value):
+        cp_other = CarInterface.get_params(car_model, self._empty_fingerprints(), self._make_car_fw(include_dsu=False),
+                                           alpha_long=False, is_release=False, docs=False)
+        assert not (cp_other.flags & ToyotaFlags.UNPLUGGED_DSU)
+
+  def test_prius_unplugged_dsu_carstate_does_not_require_pre_collision(self):
+    packer = CANPacker(DBC[CAR.TOYOTA_PRIUS][Bus.pt])
+    frames_no_pcs = self._make_prius_can_frames(packer, include_pre_collision=False)
+
+    cp_unplugged = CarInterface.get_params(CAR.TOYOTA_PRIUS, self._empty_fingerprints(), self._make_car_fw(include_dsu=False),
+                                           alpha_long=False, is_release=False, docs=False)
+    ci_unplugged = CarInterface(cp_unplugged)
+    cs = None
+    for i in range(5):
+      cs = ci_unplugged.update([(i * int(DT_CTRL * 1e9), frames_no_pcs)])
+    assert cs is not None
+    assert not cs.stockAeb
+    assert ci_unplugged.can_parsers[Bus.pt].can_valid
+    assert ci_unplugged.can_parsers[Bus.cam].can_valid
+    assert 0x283 not in ci_unplugged.can_parsers[Bus.pt].addresses
+    assert cs.canValid
+
+    # Contrast: with DSU present (UNPLUGGED_DSU unset), missing PRE_COLLISION invalidates Bus.pt
+    cp_with_dsu = CarInterface.get_params(CAR.TOYOTA_PRIUS, self._empty_fingerprints(), self._make_car_fw(include_dsu=True),
+                                          alpha_long=False, is_release=False, docs=False)
+    ci_with_dsu = CarInterface(cp_with_dsu)
+    cs_with_dsu = None
+    for i in range(5):
+      cs_with_dsu = ci_with_dsu.update([(i * int(DT_CTRL * 1e9), frames_no_pcs)])
+    assert cs_with_dsu is not None
+    assert 0x283 in ci_with_dsu.can_parsers[Bus.pt].addresses
+    assert not ci_with_dsu.can_parsers[Bus.pt].can_valid
+    assert not cs_with_dsu.canValid
+
+  def test_prius_unplugged_dsu_carcontroller_emits_static_dsu_msgs_and_fcw(self):
+    CP = CarInterface.get_params(CAR.TOYOTA_PRIUS, self._empty_fingerprints(), self._make_car_fw(include_dsu=False),
+                                 alpha_long=False, is_release=False, docs=False)
+    CI = CarInterface(CP)
+    packer = CANPacker(DBC[CAR.TOYOTA_PRIUS][Bus.pt])
+    frames = self._make_prius_can_frames(packer, include_pre_collision=False)
+
+    prius_static_msgs = [(addr, bus, fr_step, vl) for addr, cars, bus, fr_step, vl in STATIC_DSU_MSGS if CAR.TOYOTA_PRIUS in cars]
+    assert len(prius_static_msgs) == 13
+
+    now_nanos = 0
+    CC = structs.CarControl().as_reader()
+    for frame in range(100):
+      CI.update([(now_nanos, frames)])
+      _, can_sends = CI.apply(CC, now_nanos)
+
+      addr_bus = {(m[0], m[2]) for m in can_sends}
+      if frame % 3 == 0:
+        assert (0x343, 0) in addr_bus, f"missing ACC_CONTROL at frame {frame}"
+      if frame == 0:
+        assert (0x411, 0) in addr_bus, "missing PCS_HUD (FCW) at frame 0"
+      assert (0x750, 0) not in addr_bus, f"unexpected radar tester present at frame {frame}"
+
+      for addr, bus, fr_step, vl in prius_static_msgs:
+        if frame % fr_step == 0:
+          assert CanData(addr, vl, bus) in can_sends, f"missing static DSU msg {hex(addr)} bus {bus} at frame {frame}"
+
+      now_nanos += int(DT_CTRL * 1e9)
+
+    # Cross-check panda boot keep-alive 0x343 payload against DBC packer
+    expected_343 = CanData(0x343, b'\x00\x00\x41\x80\x00\x00\x00\x0f', 0)
+    assert toyotacan.create_accel_command(packer, 0, False, False, False, False, 1, False, 0) == expected_343
+
+  def test_prius_unplugged_dsu_messages_allowed_by_toyota_safety(self):
+    from opendbc.safety.tests.libsafety import libsafety_py
+
+    CP = CarInterface.get_params(CAR.TOYOTA_PRIUS, self._empty_fingerprints(), self._make_car_fw(include_dsu=False),
+                                 alpha_long=False, is_release=False, docs=False)
+    safety = libsafety_py.libsafety
+    err = safety.set_safety_hooks(CP.safetyConfigs[0].safetyModel.raw, CP.safetyConfigs[0].safetyParam)
+    assert err == 0
+
+    prius_static_msgs = [(addr, bus, vl) for addr, cars, bus, _, vl in STATIC_DSU_MSGS if CAR.TOYOTA_PRIUS in cars]
+    assert len(prius_static_msgs) == 13
+    for addr, bus, vl in prius_static_msgs:
+      pkt = libsafety_py.make_CANPacket(addr, bus, vl)
+      assert safety.safety_tx_hook(pkt), f"safety_tx_hook rejected static DSU msg {hex(addr)} bus {bus}"
+
+    fcw_pkt = libsafety_py.make_CANPacket(0x411, 0, b'\x00' * 8)
+    assert safety.safety_tx_hook(fcw_pkt), "safety_tx_hook rejected PCS_HUD (0x411)"
+
+    acc_pkt = libsafety_py.make_CANPacket(0x343, 0, b'\x00\x00\x41\x80\x00\x00\x00\x0f')
+    assert safety.safety_tx_hook(acc_pkt), "safety_tx_hook rejected idle ACC_CONTROL (0x343)"

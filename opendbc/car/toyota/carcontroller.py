@@ -35,7 +35,7 @@ MAX_USER_TORQUE = 500
 
 
 def get_long_tune(CP, params):
-  if CP.flags & ToyotaFlags.TSS2:
+  if CP.flags & (ToyotaFlags.TSS2 | ToyotaFlags.UNPLUGGED_DSU):
     kiBP = [2., 5.]
     kiV = [0.5, 0.25]
   else:
@@ -217,7 +217,10 @@ class CarController(CarControllerBase):
         self.aego.update(a_ego_blended)
         j_ego = (self.aego.x - prev_aego) / (DT_CTRL * 3)
 
-        future_t = float(np.interp(CS.out.vEgo, [2., 5.], [0.25, 0.5]))
+        if self.CP.flags & ToyotaFlags.UNPLUGGED_DSU.value:
+          future_t = float(np.interp(CS.out.vEgo, [2., 5.], [0.35, 0.75]))
+        else:
+          future_t = float(np.interp(CS.out.vEgo, [2., 5.], [0.25, 0.5]))
         a_ego_future = a_ego_blended + j_ego * future_t
 
         if CC.longActive:

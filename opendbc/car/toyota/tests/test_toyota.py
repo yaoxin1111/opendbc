@@ -5,9 +5,10 @@ from opendbc.car import Bus, CanData, DT_CTRL, structs
 from opendbc.car.structs import CarParams
 from opendbc.car.fw_versions import build_fw_dict
 from opendbc.car.toyota import toyotacan
+from opendbc.car.toyota.carcontroller import get_long_tune
 from opendbc.car.toyota.fingerprints import FW_VERSIONS
 from opendbc.car.toyota.interface import CarInterface
-from opendbc.car.toyota.values import CAR, DBC, STATIC_DSU_MSGS, ToyotaFlags, ToyotaSafetyFlags, FW_QUERY_CONFIG, PLATFORM_CODE_ECUS, \
+from opendbc.car.toyota.values import CAR, DBC, STATIC_DSU_MSGS, CarControllerParams, ToyotaFlags, ToyotaSafetyFlags, FW_QUERY_CONFIG, PLATFORM_CODE_ECUS, \
                                                   FUZZY_EXCLUDED_PLATFORMS, get_platform_codes, match_fw_to_car_fuzzy
 from opendbc.testing import fuzzy_test
 
@@ -223,6 +224,8 @@ class TestToyotaUnpluggedDSU(unittest.TestCase):
     assert CP.openpilotLongitudinalControl
     assert CP.autoResumeSng
     assert (CP.safetyConfigs[0].safetyParam & ToyotaSafetyFlags.STOCK_LONGITUDINAL) == 0
+    self.assertAlmostEqual(CP.longitudinalActuatorDelay, 0.05, places=5)
+    assert get_long_tune(CP, CarControllerParams(CP))._k_i == ([2., 5.], [0.5, 0.25])
 
   def test_prius_with_dsu_and_non_dsu_cars(self):
     cp_with_dsu = CarInterface.get_params(CAR.TOYOTA_PRIUS, self._empty_fingerprints(), self._make_car_fw(include_dsu=True),
